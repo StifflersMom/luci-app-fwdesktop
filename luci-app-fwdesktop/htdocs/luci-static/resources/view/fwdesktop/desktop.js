@@ -9,7 +9,7 @@
 'require fwdesktop.model as fwm';
 
 /* bump together with PKG_RELEASE so browsers fetch the matching stylesheet */
-const ASSET_REV = '1.0.0-31';
+const ASSET_REV = '1.0.0-32';
 
 const RT_TABLES = '/etc/iproute2/rt_tables';
 
@@ -185,10 +185,11 @@ return view.extend({
 		if (!Object.keys(this.model.objects).length)
 			this.seedDefaults();
 
-		document.querySelector('head').appendChild(E('link', {
+		const cssLink = E('link', {
 			'rel': 'stylesheet',
 			'href': L.resource('fwdesktop/desktop.css') + '?v=' + ASSET_REV + (L.env.resource_version ? '-' + L.env.resource_version : '')
-		}));
+		});
+		document.querySelector('head').appendChild(cssLink);
 
 		refreshStaleAssets();
 
@@ -241,7 +242,7 @@ return view.extend({
 
 		let wide = true;
 		try { wide = localStorage.getItem('fwdesktop.wide') != '0'; } catch (e) {}
-		this.setWide(wide);
+		this.setWide(wide, true);
 
 		document.addEventListener('fullscreenchange', () => {
 			if (!document.fullscreenElement && this.maximized)
@@ -254,9 +255,29 @@ return view.extend({
 				this.setMaximized(false);
 		});
 
+		/* fit on open: the canvas only gets its final size once the page is in
+		   the document, the stylesheet has loaded and the theme has laid out
+		   (before that the SVG is 300x150 and a fit lands tiny in the corner),
+		   so fit again on every size change until the user pans or zooms */
+		this.autoFit = this.setting('fit_on_open') != '0';
+		if (this.autoFit && window.ResizeObserver) {
+			this.fitObserver = new ResizeObserver(() => {
+				if (this.autoFit)
+					this.fitView();
+			});
+			this.fitObserver.observe(this.svg);
+		}
+		cssLink.addEventListener('load', () => {
+			if (this.autoFit)
+				window.requestAnimationFrame(() => this.fitView());
+		});
+
 		window.requestAnimationFrame(() => {
 			this.updateBackground();
-			this.fitView();
+			if (this.autoFit)
+				this.fitView();
+			else
+				this.applyPan();
 		});
 
 		this.refresh();
@@ -410,7 +431,7 @@ return view.extend({
 
 	/* --- layout ------------------------------------------------------- */
 
-	setWide(on) {
+	setWide(on, noFit) {
 		this.wide = on;
 		document.body.classList.toggle('fwd-wide', on);
 
@@ -426,7 +447,8 @@ return view.extend({
 		if (this.wideBtn)
 			this.wideBtn.classList.toggle('active', on);
 		try { localStorage.setItem('fwdesktop.wide', on ? '1' : '0'); } catch (e) {}
-		window.requestAnimationFrame(() => this.fitView());
+		if (!noFit)
+			window.requestAnimationFrame(() => this.fitView());
 	},
 
 	setMaximized(on) {
@@ -643,6 +665,7 @@ return view.extend({
 	},
 
 	zoomBy(f, cx, cy) {
+		this.autoFit = false;
 		const r = this.svg.getBoundingClientRect();
 		if (cx == null) { cx = r.width / 2; cy = r.height / 2; }
 		const k = Math.min(2.5, Math.max(0.3, this.pan.k * f));
@@ -1046,6 +1069,7 @@ return view.extend({
 			this.hideTooltip();
 		}
 		else {
+			this.autoFit = false;
 			this.drag = { mode: 'pan', cx: ev.clientX, cy: ev.clientY, px: this.pan.x, py: this.pan.y, moved: false };
 			this.svg.classList.add('fwd-panning');
 		}
@@ -2959,6 +2983,15 @@ return view.extend({
 		]);
 
 		dom.content(this.settingsPane, [
+			E('div', { 'class': 'cbi-section' }, [
+				E('h4', [ _('Desktop view') ]),
+				E('label', { 'class': 'fwd-radio' }, [
+					E('input', { 'type': 'checkbox', 'checked': this.setting('fit_on_open') != '0' ? '' : null,
+						'change': ev => this.setSetting('fit_on_open', ev.target.checked ? null : '0') }),
+					E('span', [ E('strong', [ _('Fit to view on open') ]),
+						E('div', { 'class': 'cbi-value-description' }, [ _('Zooms and centres the desktop so all objects are visible when the page is opened, like the "Fit" button. When off, the desktop opens at 100% in the top left corner.') ]) ])
+				])
+			]),
 			E('div', { 'class': 'cbi-section' }, [
 				E('h4', [ _('Reset affected connections on apply') ]),
 				E('p', [ _('The firewall lets packets of established connections pass before any rule is checked, so a new block does not stop a connection that is already open. With this option, the matching connection tracking entries are deleted right after "Save & Apply" was confirmed; those connections are then checked against the new rules again.') ]),

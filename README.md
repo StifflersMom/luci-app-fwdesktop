@@ -34,6 +34,8 @@ and `nat` sections.
   Save & Apply the conntrack entries of added, changed or removed rules are
   deleted, so established connections are checked against the new rules
   (or the whole table is flushed, if chosen).
+- **Fit to view on open** (*Settings* tab, on by default): the desktop is
+  zoomed and centred to show all objects when the page opens, like *Fit*.
 - **Backup / restore:** download `/etc/config/firewall`, `/etc/config/fwdesktop` and the routing rules/routes
   as one JSON file and restore it with a preview; restores are applied with
   LuCI's rollback protection.
