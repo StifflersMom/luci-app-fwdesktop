@@ -9,7 +9,7 @@
 'require fwdesktop.model as fwm';
 
 /* bump together with PKG_RELEASE so browsers fetch the matching stylesheet */
-const ASSET_REV = '1.0.0-32';
+const ASSET_REV = '1.0.0-33';
 
 const RT_TABLES = '/etc/iproute2/rt_tables';
 
@@ -161,7 +161,8 @@ return view.extend({
 			L.resolveDefault(callHostHints(), {}),
 			L.resolveDefault(callNetworkDump(), []),
 			L.resolveDefault(fs.read(RT_TABLES), ''),
-			L.resolveDefault(callNetworkDevices(), {})
+			L.resolveDefault(callNetworkDevices(), {}),
+			L.hasSystemFeature('offloading') ? L.resolveDefault(fs.exec('/usr/libexec/fwdesktop-hwoffload'), null) : null
 		]);
 	},
 
@@ -173,6 +174,7 @@ return view.extend({
 		this.rtTables = this.parseRtTables(data[3] || '');
 		this.rtAll = this.parseRtAll(data[3] || '');
 		this.netDevices = data[4] || {};
+		this.hwOffload = !!(data[5] && String(data[5].stdout || '').trim() == '1');
 		this.rtPending = {};
 		this.zones = uci.sections('firewall', 'zone').map(z => z.name).filter(Boolean);
 		this.model = fwm.fromSections(uci.sections('fwdesktop'));
@@ -2974,6 +2976,128 @@ return view.extend({
 		this.markDirty();
 	},
 
+	/* --- firewall general settings (fw4 'defaults' section of /etc/config/firewall) --- */
+
+	fwDefaultsSid() {
+		const d = uci.sections('firewall', 'defaults')[0];
+		return d ? d['.name'] : null;
+	},
+
+	fwDefault(name) {
+		const sid = this.fwDefaultsSid();
+		return sid ? uci.get('firewall', sid, name) : null;
+	},
+
+	setFwDefault(changes) {
+		let sid = this.fwDefaultsSid();
+		if (!sid)
+			sid = uci.add('firewall', 'defaults');
+		for (const k in changes)
+			uci.set('firewall', sid, k, (changes[k] == null || changes[k] === '') ? null : changes[k]);
+		this.markDirty();
+	},
+
+	renderFwDefaults() {
+		const get = n => this.fwDefault(n);
+		const bool = (n, dflt) => { const v = get(n); return v == null ? dflt : (v == '1' || v == 'on' || v == 'true' || v == 'yes'); };
+		const POL = { ACCEPT: _('accept'), REJECT: _('reject'), DROP: _('drop') };
+		const pol = n => (get(n) || 'DROP').toUpperCase();
+
+		const select = (value, choices, onChange) => {
+			const w = new ui.Select(value, choices, { optional: false, sort: false });
+			const node = w.render();
+			node.addEventListener('widget-change', () => onChange(w.getValue()));
+			return node;
+		};
+		/* fw4 default given as second arg: unset when the box matches it */
+		const flag = (n, dflt, extra) => {
+			const w = new ui.Checkbox(bool(n, dflt) ? '1' : '0', { value_enabled: '1', value_disabled: '0' });
+			const node = w.render();
+			node.addEventListener('widget-change', () => {
+				const on = w.getValue() == '1';
+				const ch = Object.assign({}, extra || {});
+				ch[n] = on == dflt ? null : (on ? '1' : '0');
+				this.setFwDefault(ch);
+			});
+			return node;
+		};
+		const text = (n, placeholder, datatype, validate) => {
+			const w = new ui.Textfield(get(n) || '', { optional: true, placeholder: placeholder, datatype: datatype, validate: validate });
+			const node = w.render();
+			node.addEventListener('widget-change', () => {
+				w.triggerValidation();
+				if (w.isValid())
+					this.setFwDefault({ [n]: w.getValue().trim() });
+			});
+			return node;
+		};
+
+		const synOn = get('synflood_protect') != null ? bool('synflood_protect', false) : bool('syn_flood', false);
+		const synW = new ui.Checkbox(synOn ? '1' : '0', { value_enabled: '1', value_disabled: '0' });
+		const synNode = synW.render();
+		/* like stock LuCI: drop the legacy syn_flood name when writing */
+		synNode.addEventListener('widget-change', () =>
+			this.setFwDefault({ syn_flood: null, synflood_protect: synW.getValue() == '1' ? '1' : null }));
+
+		const offType = get('flow_offloading') == '1' ? (get('flow_offloading_hw') == '1' ? '2' : '1') : '0';
+		const offChoices = { '0': _('None'), '1': _('Software flow offloading') };
+		if (this.hwOffload || offType == '2')
+			offChoices['2'] = _('Hardware flow offloading');
+		const offloading = L.hasSystemFeature('offloading') || offType != '0';
+
+		/* the reject codes fw4 accepts (parse_reject_code) */
+		const REJ_ICMP = { 'port-unreachable': _('ICMP port unreachable'), 'admin-prohibited': _('ICMP administratively prohibited'), 'host-unreachable': _('ICMP host unreachable'), 'no-route': _('ICMP no route') };
+		const REJ_TCP = Object.assign({ 'tcp-reset': _('TCP reset (default)') }, REJ_ICMP);
+		const REJ_ANY = Object.assign({}, REJ_ICMP, { 'port-unreachable': _('ICMP port unreachable (default)') });
+
+		return [
+			E('div', { 'class': 'cbi-section fwd-fwdefaults' }, [
+				E('h4', [ _('Firewall general settings') ]),
+				E('p', { 'class': 'cbi-section-descr' }, [ _('The same settings as "General Settings" under Network → Firewall (section defaults of /etc/config/firewall).') ]),
+				E('div', { 'class': 'fwd-form' }, [
+					this.formRow(_('Enable SYN-flood protection'), synNode, _('Limits new TCP connections to the rate below; excess SYN packets are dropped.'), 'synflood_protect'),
+					this.formRow(_('Drop invalid packets'), flag('drop_invalid', false), _('Drops packets that do not belong to any known connection state (conntrack "invalid").'), 'drop_invalid'),
+					this.formRow(_('Input'), select(pol('input'), POL, v => this.setFwDefault({ input: v })), _('Default for traffic to the router that no zone handles.'), 'input'),
+					this.formRow(_('Output'), select(pol('output'), POL, v => this.setFwDefault({ output: v })), _('Default for traffic sent by the router that no zone handles.'), 'output'),
+					this.formRow(_('Forward'), select(pol('forward'), POL, v => this.setFwDefault({ forward: v })), _('Default for forwarded traffic that no zone or forwarding handles.'), 'forward')
+				])
+			]),
+			offloading ? E('div', { 'class': 'cbi-section' }, [
+				E('h4', [ _('Routing/NAT Offloading') ]),
+				E('p', { 'class': 'cbi-section-descr' }, [ _('Not fully compatible with QoS/SQM.') ]),
+				E('div', { 'class': 'fwd-form' }, [
+					this.formRow(_('Flow offloading type'), select(offType, offChoices, v => this.setFwDefault({
+						flow_offloading: v == '0' ? null : '1',
+						flow_offloading_hw: v == '2' ? '1' : null
+					})), E('span', [
+						_('Software: established flows bypass the firewall and routing in the kernel.'), ' ',
+						this.hwOffload
+							? _('Hardware: flows are handed to the switch/NIC (requires hardware NAT support).')
+							: _('Hardware offloading is not offered because the network devices do not support it.')
+					]), 'offloading')
+				])
+			]) : '',
+			E('div', { 'class': 'cbi-section' }, [
+				E('details', { 'class': 'fwd-details', 'open': this.fwAdvOpen ? '' : null,
+					'toggle': ev => { this.fwAdvOpen = ev.target.open; } }, [
+					E('summary', [ _('Advanced firewall settings') ]),
+					E('div', { 'class': 'fwd-form' }, [
+						this.formRow(_('SYN-flood rate'), text('synflood_rate', '25/second', null, (sid, v) => {
+							/* fw4 parse_limit: n[/unit], unit may be abbreviated */
+							const m = String(v).trim().match(/^[0-9]+(?:\/([a-z]+))?$/);
+							return (!String(v).trim() || (m && (!m[1] || [ 'second', 'minute', 'hour', 'day' ].some(u => u.indexOf(m[1]) == 0))))
+								? true : _('Expecting a rate like 25/second, 500/minute');
+						}), _('Allowed rate of new TCP connections, e.g. 25/second or 1000/minute.'), 'synflood_rate'),
+						this.formRow(_('SYN-flood burst'), text('synflood_burst', '50', 'uinteger'), null, 'synflood_burst'),
+						this.formRow(_('Automatic conntrack helpers'), flag('auto_helper', true), _('Assigns conntrack helpers (FTP, SIP, ...) automatically to zones without masquerading.'), 'auto_helper'),
+						this.formRow(_('TCP reject reply'), select(get('tcp_reject_code') || 'tcp-reset', REJ_TCP, v => this.setFwDefault({ tcp_reject_code: v == 'tcp-reset' ? null : v })), _('Reply sent when a TCP packet is rejected.'), 'tcp_reject_code'),
+						this.formRow(_('Other reject reply'), select(get('any_reject_code') || 'port-unreachable', REJ_ANY, v => this.setFwDefault({ any_reject_code: v == 'port-unreachable' ? null : v })), _('Reply sent when any other packet is rejected.'), 'any_reject_code')
+					])
+				])
+			])
+		];
+	},
+
 	renderSettings() {
 		const ct = this.setting('ct_reset');
 		const radio = (value, title, descr) => E('label', { 'class': 'fwd-radio' }, [
@@ -2982,7 +3106,7 @@ return view.extend({
 			E('span', [ E('strong', [ title ]), E('div', { 'class': 'cbi-value-description' }, [ descr ]) ])
 		]);
 
-		dom.content(this.settingsPane, [
+		dom.content(this.settingsPane, this.renderFwDefaults().concat([
 			E('div', { 'class': 'cbi-section' }, [
 				E('h4', [ _('Desktop view') ]),
 				E('label', { 'class': 'fwd-radio' }, [
@@ -3002,7 +3126,7 @@ return view.extend({
 					_('Flushes the whole table when firewall rules changed. Every connection, including NATed internet traffic, has to reconnect.')),
 				E('p', { 'class': 'cbi-section-descr' }, [ _('Flows accelerated by flow offloading are removed together with their tracking entries. The result is logged on the router (logread -e fwdesktop).') ])
 			])
-		]);
+		]));
 	},
 
 	/* minimal UCI file parser (for the applied /etc/config/firewall) */

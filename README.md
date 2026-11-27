@@ -30,6 +30,12 @@ and `nat` sections.
   mark, ports, priority → table, goto or prohibit/unreachable/blackhole) and
   static routes per routing table on the *Routing* tab, with a live view of
   `ip rule` / `ip route`; stored in `/etc/config/network`.
+- **Firewall general settings** (*Settings* tab): the fw4 `defaults` section
+  of `/etc/config/firewall` like LuCI's *General Settings*: SYN-flood
+  protection (rate/burst), drop invalid packets, default input/output/forward
+  policies, Routing/NAT offloading (none/software/hardware; hardware only when
+  fw4's offload test passes on the zone devices), conntrack helpers and reject
+  replies.
 - **Reset affected connections on apply** (optional, *Settings* tab): after
   Save & Apply the conntrack entries of added, changed or removed rules are
   deleted, so established connections are checked against the new rules

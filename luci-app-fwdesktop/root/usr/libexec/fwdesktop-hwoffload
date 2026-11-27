@@ -1,0 +1,13 @@
+#!/usr/bin/ucode
+// Prints 1 when the network devices of the firewall zones support hardware
+// flow offloading, else 0 (same nft test fw4 runs before enabling it).
+// Called by luci-app-fwdesktop to decide whether to offer "Hardware flow
+// offloading" in its settings.
+'use strict';
+
+let fw4 = require('fw4');
+
+fw4.load(false);
+fw4.state.defaults.flow_offloading_hw = true;
+
+print(fw4.resolve_hw_offload_devices() ? '1\n' : '0\n');
