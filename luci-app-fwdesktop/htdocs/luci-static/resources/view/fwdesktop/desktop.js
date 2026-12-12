@@ -9,7 +9,7 @@
 'require fwdesktop.model as fwm';
 
 /* bump together with PKG_RELEASE so browsers fetch the matching stylesheet */
-const ASSET_REV = '1.0.0-34';
+const ASSET_REV = '1.0.0-35';
 
 const RT_TABLES = '/etc/iproute2/rt_tables';
 
@@ -148,6 +148,32 @@ function ip6Network(addr, len) {
 function ip4ToInt(ip) {
 	const m = String(ip).match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
 	return m ? (((+m[1]) << 24) >>> 0) + ((+m[2]) << 16) + ((+m[3]) << 8) + (+m[4]) : null;
+}
+
+/* [first, last] of an IPv4 address, CIDR or range as integers ("!" ignored), else null */
+function ip4Span(v) {
+	const s = String(v || '').trim().replace(/^!\s*/, '');
+	let m = s.match(/^(\d+\.\d+\.\d+\.\d+)\s*-\s*(\d+\.\d+\.\d+\.\d+)$/);
+	if (m) {
+		const a = ip4ToInt(m[1]), b = ip4ToInt(m[2]);
+		return (a != null && b != null) ? [ Math.min(a, b), Math.max(a, b) ] : null;
+	}
+	m = s.match(/^(\d+\.\d+\.\d+\.\d+)(?:\/(\d+))?$/);
+	const ip = m ? ip4ToInt(m[1]) : null;
+	const len = (m && m[2] != null) ? +m[2] : 32;
+	if (ip == null || len > 32)
+		return null;
+	const size = Math.pow(2, 32 - len);
+	const lo = Math.floor(ip / size) * size;
+	return [ lo, lo + size - 1 ];
+}
+
+/* does one of the port specs ("80", "67-68", "1000:2000") cover port n */
+function portCovers(ports, n) {
+	return (ports || []).some(function(p) {
+		const m = String(p).match(/^(\d+)(?:[-:](\d+))?$/);
+		return m && n >= +m[1] && n <= +(m[2] || m[1]);
+	});
 }
 
 function clone(o) {
@@ -426,9 +452,212 @@ return view.extend({
 			this.policyBtn = btn(_('Zone policies'), this.showPolicies ? 'active' : '', () => this.setShowPolicies(!this.showPolicies)),
 			this.wideBtn = btn(_('Wide layout'), '', () => this.setWide(!this.wide)),
 			this.maxBtn = btn(_('Fullscreen'), '', () => this.setMaximized(!this.maximized)),
+			E('span', { 'class': 'fwd-sep' }),
+			this.renderSearch(),
 			E('span', { 'class': 'fwd-spacer' }),
 			this.statusEl
 		]);
+	},
+
+	/* --- search ------------------------------------------------------- */
+
+	renderSearch() {
+		this.searchInput = E('input', {
+			'type': 'text',
+			'class': 'fwd-search-input',
+			'placeholder': _('Search…'),
+			'title': _('Names, IP addresses or subnets, zone networks and devices, set entries, services and ports, connection names. Enter zooms to the matches, Esc clears.'),
+			'spellcheck': 'false',
+			'autocomplete': 'off',
+			'input': () => this.applySearch(),
+			'keydown': ev => {
+				if (ev.key == 'Escape') {
+					ev.preventDefault();
+					this.clearSearch();
+				}
+				else if (ev.key == 'Enter') {
+					ev.preventDefault();
+					if (this.searchZoom && this.searchZoom.length) {
+						this.autoFit = false;
+						this.fitView(this.searchZoom);
+					}
+				}
+			}
+		});
+		this.searchClear = E('button', {
+			'type': 'button',
+			'class': 'fwd-search-clear',
+			'title': _('Clear search'),
+			'aria-label': _('Clear search'),
+			'click': () => this.clearSearch()
+		}, [ '×' ]);
+		this.searchCount = E('span', { 'class': 'fwd-search-count' });
+
+		return E('span', { 'class': 'fwd-search' }, [
+			E('span', { 'class': 'fwd-search-box' }, [ this.searchInput, this.searchClear ]),
+			this.searchCount
+		]);
+	},
+
+	clearSearch() {
+		if (!this.searchInput)
+			return;
+		this.searchInput.value = '';
+		this.applySearch();
+		this.searchInput.focus();
+	},
+
+	/* the current query, prepared for matching, or null */
+	searchQuery() {
+		const s = this.searchInput ? this.searchInput.value.trim().toLowerCase() : '';
+		if (!s)
+			return null;
+
+		const q = { s: s, span: null, port: null };
+		if (s.match(/^\d+\.\d+\.\d+\.\d+(\/\d+)?$/))
+			q.span = ip4Span(s);
+		if (s.match(/^\d{1,5}$/)) {
+			q.port = +s;
+			/* a bare number must not hit inside a longer number (80 in 8080) */
+			q.re = new RegExp('(^|[^0-9])' + s + '($|[^0-9])');
+		}
+		return q;
+	},
+
+	searchText(q, v) {
+		if (v == null || v === '')
+			return false;
+		v = String(v).toLowerCase();
+		return q.re ? q.re.test(v) : v.includes(q.s);
+	},
+
+	/* text match, or for an IPv4 query: the address / subnet / range overlaps it */
+	searchAddr(q, v) {
+		if (this.searchText(q, v))
+			return true;
+		const sp = q.span ? ip4Span(v) : null;
+		return !!(sp && sp[0] <= q.span[1] && q.span[0] <= sp[1]);
+	},
+
+	objectMatches(o, q) {
+		const texts = [ o.label, o.comment, TYPE_LABELS[o.type] ];
+		const addrs = o.address.slice();
+
+		if (o.type == 'ipset') {
+			texts.push(o.ipset);
+			const st = uci.sections('firewall', 'ipset').filter(s => s.name == o.ipset)[0];
+			if (st) {
+				texts.push(st.loadfile, st.comment);
+				addrs.push(...fwm.toList(st.entry));
+			}
+		}
+		else if (o.type == 'zone') {
+			texts.push(o.zone);
+			const zs = uci.sections('firewall', 'zone').filter(s => s.name == o.zone)[0];
+			if (zs) {
+				const nets = fwm.toList(zs.network);
+				texts.push(...nets, ...fwm.toList(zs.device));
+				addrs.push(...fwm.toList(zs.subnet));
+				/* live subnets and devices of the zone's interfaces */
+				for (const ifc of (this.ifaces || [])) {
+					if (!nets.includes(ifc.interface))
+						continue;
+					texts.push(ifc.l3_device, ifc.device);
+					for (const a of (ifc['ipv4-address'] || []).concat(ifc['ipv6-address'] || []))
+						addrs.push(a.address + '/' + a.mask);
+				}
+			}
+		}
+		else if (o.type == 'router') {
+			/* only the router's own addresses, not whole subnets */
+			for (const ifc of (this.ifaces || []))
+				for (const a of (ifc['ipv4-address'] || []).concat(ifc['ipv6-address'] || []))
+					addrs.push(a.address);
+		}
+
+		return texts.some(v => this.searchText(q, v)) || addrs.some(v => this.searchAddr(q, v));
+	},
+
+	connMatches(c, q, svcs) {
+		if ([ c.label, c.comment, c.ext_port ].concat(c.fwopt).some(v => this.searchText(q, v)))
+			return true;
+		if (q.port != null && c.nat == 'dnat' && portCovers([ c.ext_port ], q.port))
+			return true;
+
+		/* services, group members included */
+		const seen = {};
+		const check = id => {
+			if (seen[id])
+				return false;
+			seen[id] = true;
+			const s = svcs[id];
+			if (!s)
+				return this.searchText(q, id);
+			if (this.searchText(q, s.label) || (q.port == null && this.searchText(q, fwm.describeService(s))))
+				return true;
+			if (q.port != null && [ 'tcp', 'udp', 'tcpudp' ].includes(s.proto) && portCovers(s.port, q.port))
+				return true;
+			return s.proto == 'group' && fwm.toList(s.member).some(check);
+		};
+		return c.service.some(check);
+	},
+
+	/* highlight matching objects and lines, dim the rest; runs after every redraw */
+	applySearch() {
+		if (!this.nodeLayer || !this.edgeLayer)
+			return;
+
+		const q = this.searchQuery();
+		const hits = {}, related = {}, edgeHits = {};
+
+		if (q) {
+			const svcs = fwm.allServices(this.model);
+			for (const id in this.model.objects)
+				if (this.objectMatches(this.model.objects[id], q))
+					hits[id] = true;
+			/* groups that contain a hit stay visible */
+			for (const id in this.model.objects) {
+				const o = this.model.objects[id];
+				if (o.type == 'group' && o.member.some(m => hits[m]))
+					related[id] = true;
+			}
+			for (const key in (this.bundleMap || {})) {
+				const bd = this.bundleMap[key];
+				if (!bd.policy && bd.conns.some(c => this.connMatches(c, q, svcs))) {
+					edgeHits[key] = true;
+					related[bd.src] = related[bd.dest] = true;
+				}
+			}
+		}
+
+		this.nodeLayer.querySelectorAll('.fwd-node').forEach(n => {
+			const id = n.getAttribute('data-id');
+			n.classList.toggle('search-hit', !!hits[id]);
+			n.classList.toggle('search-dim', !!q && !hits[id] && !related[id]);
+		});
+		this.edgeLayer.querySelectorAll('.fwd-edge').forEach(e => {
+			const key = e.getAttribute('data-bundle');
+			const bd = this.bundleMap[key];
+			const touches = bd && (hits[bd.src] || hits[bd.dest]);
+			e.classList.toggle('search-hit', !!edgeHits[key]);
+			e.classList.toggle('search-dim', !!q && !edgeHits[key] && !touches);
+		});
+
+		if (this.searchCount) {
+			const no = Object.keys(hits).length, ne = Object.keys(edgeHits).length;
+			this.searchCount.textContent = !q ? ''
+				: (!no && !ne) ? _('no matches')
+				: [ N_(no, '%d object', '%d objects').format(no), N_(ne, '%d line', '%d lines').format(ne) ].join(', ');
+			this.searchCount.classList.toggle('none', !!q && !no && !ne);
+		}
+		if (this.searchClear)
+			this.searchClear.style.visibility = q ? 'visible' : 'hidden';
+
+		/* Enter zooms to the matching objects and the ends of matching lines */
+		const zoom = Object.assign({}, hits);
+		for (const key in edgeHits)
+			zoom[this.bundleMap[key].src] = zoom[this.bundleMap[key].dest] = true;
+		this.searchZoom = Object.keys(zoom);
 	},
 
 	/* --- layout ------------------------------------------------------- */
@@ -677,8 +906,11 @@ return view.extend({
 		this.applyPan();
 	},
 
-	fitView() {
-		const objs = Object.values(this.model.objects);
+	/* fit all objects, or only the given object ids (if any of them exist) */
+	fitView(ids) {
+		let objs = (ids || []).map(id => this.model.objects[id]).filter(Boolean);
+		if (!objs.length)
+			objs = Object.values(this.model.objects);
 		const r = this.svg.getBoundingClientRect();
 		if (!objs.length || !r.width) {
 			this.applyPan();
@@ -941,6 +1173,7 @@ return view.extend({
 		}
 
 		dom.content(this.edgeLayer, edges);
+		this.applySearch();
 	},
 
 	/* hover card listing every connection of a line */

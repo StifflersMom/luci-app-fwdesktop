@@ -65,6 +65,10 @@ and `nat` sections.
   through LuCI's Save & Apply with automatic rollback.
 - Live preview of the generated fw4 configuration, problem checks, wide layout
   and fullscreen mode.
+- **Search** in the desktop toolbar: names, IP addresses and subnets (an address
+  also finds the networks and zones that contain it), zone networks and devices,
+  IP set entries, services and ports, connection names. Matches are highlighted,
+  the rest is dimmed; Enter zooms to the matches, Esc clears.
 
 | Connections between two objects | Importing existing rules |
 |---|---|
