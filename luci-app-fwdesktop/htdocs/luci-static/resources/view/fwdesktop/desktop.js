@@ -9,7 +9,7 @@
 'require fwdesktop.model as fwm';
 
 /* bump together with PKG_RELEASE so browsers fetch the matching stylesheet */
-const ASSET_REV = '1.0.0-33';
+const ASSET_REV = '1.0.0-34';
 
 const RT_TABLES = '/etc/iproute2/rt_tables';
 
@@ -1488,9 +1488,12 @@ return view.extend({
 	serviceChoices(excludeId) {
 		const c = {};
 		const svcs = fwm.allServices(this.model);
-		for (const id in svcs)
-			if (id != excludeId)
-				c[id] = '%s (%s)'.format(svcs[id].label, fwm.describeService(svcs[id]));
+		/* alphabetical by name, case-insensitive; "Any" stays on top */
+		const ids = Object.keys(svcs).filter(id => id != excludeId).sort((a, b) =>
+			(b == 'b_any') - (a == 'b_any') ||
+			String(svcs[a].label).localeCompare(String(svcs[b].label), undefined, { sensitivity: 'base', numeric: true }));
+		for (const id of ids)
+			c[id] = '%s (%s)'.format(svcs[id].label, fwm.describeService(svcs[id]));
 		return c;
 	},
 
@@ -3523,7 +3526,7 @@ return view.extend({
 			])
 		]));
 
-		const builtin = fwm.BUILTIN_SERVICES.map(s => E('span', { 'class': 'fwd-pill', 'title': fwm.describeService(s) }, [ s.label ]));
+		const builtin = fwm.BUILTIN_SERVICES.slice().sort((a, b) => a.label.localeCompare(b.label, undefined, { sensitivity: 'base', numeric: true })).map(s => E('span', { 'class': 'fwd-pill', 'title': fwm.describeService(s) }, [ s.label ]));
 
 		dom.content(this.svcPane, [
 			E('h4', [ _('Custom services') ]),
