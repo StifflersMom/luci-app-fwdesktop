@@ -18,6 +18,7 @@ jobs:
           node tests/import.test.js
           node tests/ipset.test.js
           node tests/schema.test.js
+          node tests/routecheck.test.js
       - name: JavaScript syntax
         run: |
           for f in $(find luci-app-fwdesktop/htdocs -name '*.js'); do node --check "$f"; done

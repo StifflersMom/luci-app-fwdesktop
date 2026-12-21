@@ -9,7 +9,7 @@
 'require fwdesktop.model as fwm';
 
 /* bump together with PKG_RELEASE so browsers fetch the matching stylesheet */
-const ASSET_REV = '1.0.0-35';
+const ASSET_REV = '1.0.0-36';
 
 const RT_TABLES = '/etc/iproute2/rt_tables';
 
@@ -188,7 +188,9 @@ return view.extend({
 			L.resolveDefault(callNetworkDump(), []),
 			L.resolveDefault(fs.read(RT_TABLES), ''),
 			L.resolveDefault(callNetworkDevices(), {}),
-			L.hasSystemFeature('offloading') ? L.resolveDefault(fs.exec('/usr/libexec/fwdesktop-hwoffload'), null) : null
+			L.hasSystemFeature('offloading') ? L.resolveDefault(fs.exec('/usr/libexec/fwdesktop-hwoffload'), null) : null,
+			L.resolveDefault(fs.exec_direct('/sbin/ip', [ '-4', 'route', 'show', 'table', 'all' ]), ''),
+			L.resolveDefault(fs.exec_direct('/sbin/ip', [ '-4', 'rule', 'show' ]), '')
 		]);
 	},
 
@@ -202,6 +204,11 @@ return view.extend({
 		this.netDevices = data[4] || {};
 		this.hwOffload = !!(data[5] && String(data[5].stdout || '').trim() == '1');
 		this.rtPending = {};
+		this.liveRoutes = fwm.parseIpRoutes(data[6]);
+		this.liveRules = fwm.parseIpRules(data[7]);
+		/* what netifd made of the configuration is replaced by the edited configuration */
+		this.loadedRoutes = this.configRoutes();
+		this.loadedRules = uci.sections('network', 'rule').map(s => Object.assign({}, s));
 		this.zones = uci.sections('firewall', 'zone').map(z => z.name).filter(Boolean);
 		this.model = fwm.fromSections(uci.sections('fwdesktop'));
 		this.pan = { x: 40, y: 30, k: 1 };
@@ -386,6 +393,9 @@ return view.extend({
 		this.problems = {};
 		for (const p of this.gen.problems)
 			(this.problems[p.conn] = this.problems[p.conn] || []).push(p.msg);
+		this.routeIssues = {};
+		for (const w of this.checkRouting())
+			(this.routeIssues[w.conn] = this.routeIssues[w.conn] || []).push(w);
 
 		this.drawCanvas();
 		this.renderConnections();
@@ -2255,7 +2265,7 @@ return view.extend({
 				E('td', { 'class': 'td' }, this.connServices(c).map(l => E('span', { 'class': 'fwd-pill' }, [ l ]))),
 				E('td', { 'class': 'td' }, [ E('span', { 'class': 'fwd-pill ' + c.action }, [ ACTION_LABELS[c.action] ]) ]),
 				E('td', { 'class': 'td' }, [ { none: '-', masq: _('Masquerade'), nosnat: _('No source rewrite'), dnat: _('Port forward') + (c.ext_port ? ' (' + c.ext_port + ')' : '') }[c.nat] ]),
-				E('td', { 'class': 'td' }, [ c.label || '' ].concat(prob ? prob.map(p => E('div', { 'class': 'fwd-problem' }, [ p ])) : [])),
+				E('td', { 'class': 'td' }, [ c.label || '' ].concat(prob ? prob.map(p => E('div', { 'class': 'fwd-problem' }, [ p ])) : [], this.routeIssueNodes(cid))),
 				E('td', { 'class': 'td fwd-actions' }, [
 					this.smallBtn('▲', '', () => this.moveConnection(cid, -1), i == 0),
 					this.smallBtn('▼', '', () => this.moveConnection(cid, 1), i == order.length - 1),
@@ -2274,6 +2284,131 @@ return view.extend({
 				this.smallBtn(_('Import existing rules…'), '', () => this.importDialog())
 			])
 		]);
+	},
+
+	/* --- does the policy routing send allowed traffic to the right zone? -- */
+
+	/* number or name of a routing table -> its name in rt_tables, if it has one */
+	tableName(t) {
+		if (!t) return 'main';
+		const builtin = { '253': 'default', '254': 'main', '255': 'local' };
+		if (builtin[t]) return builtin[t];
+		if (/^[0-9]+$/.test(t))
+			for (const name in this.rtAll)
+				if (this.rtAll[name] == t) return name;
+		return t;
+	},
+
+	/* enabled IPv4 static routes of /etc/config/network */
+	configRoutes() {
+		return uci.sections('network', 'route').filter(s => s.disabled != '1' && s.target).map(s => {
+			let target = s.target;
+			if (s.netmask && target.indexOf('/') < 0)
+				target += '/' + s.netmask.split('.').reduce((n, o) => n + ((+o).toString(2).match(/1/g) || []).length, 0);
+			return {
+				table: this.tableName(s.table || uci.get('network', s.interface, 'ip4table')),
+				target: target == '0.0.0.0/0' ? 'default' : target.replace(/[/]32$/, ''),
+				type: s.type || 'unicast', metric: +s.metric || 0, iface: s.interface || ''
+			};
+		});
+	},
+
+	checkRouting() {
+		const zoneOf = {}, ifaceOf = {}, wild = [];
+		for (const z of uci.sections('firewall', 'zone')) {
+			for (const n of fwm.toList(z.network)) zoneOf[n] = z.name;
+			for (const d of fwm.toList(z.device)) wild.push([ d, z.name ]);
+		}
+		for (const ifc of this.ifaces) {
+			const dev = ifc.l3_device || ifc.device;
+			if (dev && (!ifaceOf[dev] || !zoneOf[ifaceOf[dev]])) ifaceOf[dev] = ifc.interface;
+		}
+		const devZone = dev => {
+			if (zoneOf[ifaceOf[dev]]) return zoneOf[ifaceOf[dev]];
+			const w = wild.filter(x => x[0] == dev || (x[0].slice(-1) == '+' && dev.indexOf(x[0].slice(0, -1)) == 0))[0];
+			return w ? w[1] : null;
+		};
+
+		const key = r => [ this.tableName(r.table), r.target ].join(' ');
+		const loaded = this.loadedRoutes.map(key);
+		const routes = this.liveRoutes.filter(r => !loaded.includes(key(r))).map(r => Object.assign({}, r, {
+			table: this.tableName(r.table), iface: ifaceOf[r.dev] || null, zone: devZone(r.dev)
+		})).concat(this.configRoutes().map(r => Object.assign({}, r, { zone: zoneOf[r.iface] || null })));
+
+		/* active rules that no section of the configuration explains (pbr, mwan3, ip4table, ...) */
+		const norm = a => String(a || '').replace(/[/]32$/, '').replace(/^0[.]0[.]0[.]0[/]0$/, '');
+		const rkey = r => [ norm(r.src), norm(r.dest), this.tableName(r.lookup) ].join(' ');
+		const known = this.loadedRules.map(rkey);
+		const foreign = this.liveRules.filter(r => +r.priority > 0 && +r.priority < 32766 && !known.includes(rkey(r)));
+		const named = r => Object.assign({}, r, r.lookup ? { lookup: this.tableName(r.lookup) } : {});
+
+		return fwm.checkRouting(this.model, {
+			rules: uci.sections('network', 'rule').map(named),
+			foreignRules: foreign.map(named),
+			routes: routes,
+			uplinks: this.zones.filter(z => this.isPublicZone(z))
+		});
+	},
+
+	routeIssueText(w) {
+		const rule = '%d: %s, %s'.format(w.rule.priority, this.ruleSummary(w.rule), this.ruleAction(w.rule));
+		return (w.reply
+			? _('Routing: replies from %s to %s leave through zone "%s" instead of "%s" (rule %s)')
+			: _('Routing: traffic from %s to %s leaves through zone "%s" instead of "%s" (rule %s)'))
+			.format(w.src, w.dest, w.got, w.want, rule) +
+			(w.whole ? '' : ' ' + _('- only part of it, e.g. %s → %s').format(w.example[0], w.example[1]));
+	},
+
+	routeIssueNodes(cid) {
+		const list = (this.routeIssues && this.routeIssues[cid]) || [];
+		if (!list.length)
+			return [];
+		const nodes = list.slice(0, 3).map(w => E('div', { 'class': 'fwd-problem' }, [ this.routeIssueText(w) ]));
+		if (list.length > 3)
+			nodes.push(E('div', { 'class': 'fwd-tip-sub' }, [ _('and %d more').format(list.length - 3) ]));
+		if (list.some(w => w.fix))
+			nodes.push(this.smallBtn(_('Add routing rule…'), 'cbi-button-add', () => this.routeFixDialog(cid)));
+		return nodes;
+	},
+
+	routeFixDialog(cid) {
+		const c = this.model.connections[cid];
+		const so = this.model.objects[c.src], dob = this.model.objects[c.dest];
+		const title = '%s %s %s'.format(so.label, c.bidir ? '↔' : '→', dob.label);
+		const picks = this.routeIssues[cid].filter(w => w.fix).map(w => ({
+			w: w, box: E('input', { 'type': 'checkbox', 'checked': '' })
+		}));
+
+		const add = () => {
+			const chosen = picks.filter(p => p.box.checked);
+			if (!chosen.length)
+				return;
+			for (const p of chosen) {
+				const id = uci.add('network', 'rule');
+				for (const k of [ 'priority', 'src', 'dest', 'lookup' ])
+					uci.set('network', id, k, p.w.fix[k]);
+				uci.set('network', id, 'comment', title);
+			}
+			ui.hideModal();
+			this.markDirty();
+		};
+
+		ui.showModal(_('Add routing rules: %s').format(title), [
+			E('p', [ _('The firewall allows this connection, but the routing rules send its packets elsewhere. These rules send them to the right zone. They appear on the Routing tab, where you can change them, and take effect with Save & Apply.') ]),
+			E('div', { 'style': 'max-height:55vh;overflow:auto' }, [
+				this.table([ _('Add'), _('Priority'), _('Match'), _('Action'), _('Leads to zone') ], picks.map(p => E('tr', { 'class': 'tr' }, [
+					E('td', { 'class': 'td' }, [ p.box ]),
+					E('td', { 'class': 'td' }, [ p.w.fix.priority ]),
+					E('td', { 'class': 'td' }, [ this.ruleSummary(p.w.fix) ]),
+					E('td', { 'class': 'td' }, [ E('strong', [ this.ruleAction(p.w.fix) ]) ]),
+					E('td', { 'class': 'td' }, [ p.w.want ])
+				])), '')
+			]),
+			E('div', { 'class': 'fwd-dialog-buttons' }, [
+				E('button', { 'class': 'cbi-button', 'click': ui.hideModal }, [ _('Cancel') ]),
+				E('button', { 'class': 'cbi-button cbi-button-positive', 'click': add }, [ _('Add') ])
+			])
+		], 'cbi-modal');
 	},
 
 	renderObjects() {

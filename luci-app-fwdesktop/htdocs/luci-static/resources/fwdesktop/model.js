@@ -1196,6 +1196,426 @@ function importFirewall(model, fwSections, opts) {
 	return results;
 }
 
+/* --- policy routing check --------------------------------------------- */
+
+/*
+ * An allowed connection only works if the routing really sends its packets to
+ * the zone the firewall rule names. The functions below walk the IPv4 routing
+ * rules like the kernel does and report connections whose traffic (or whose
+ * replies) would leave through another zone, although some routing table does
+ * know the way into the right one.
+ *
+ * Addresses are handled as [first, last] integer spans.
+ */
+
+const IP4_MAX = 4294967295;
+const CIDR4_RE = /^(\d+)\.(\d+)\.(\d+)\.(\d+)(?:\/(\d+))?$/;
+const RANGE4_RE = /^([\d.]+)\s*-\s*([\d.]+)$/;
+const LIVE_RULE_RE = /^(\d+):\s+(.*)$/;
+const ROUTE_TYPES = [ 'unicast', 'local', 'broadcast', 'multicast', 'anycast', 'throw', 'unreachable', 'prohibit', 'blackhole' ];
+const ROUTE_CHECK_MAX_CELLS = 20000;
+
+function ip4Text(n) {
+	return [ Math.floor(n / 16777216), Math.floor(n / 65536) % 256, Math.floor(n / 256) % 256, n % 256 ].join('.');
+}
+
+/* span of an address, CIDR or "a-b" range; null if it is none (IPv6, negated, ...) */
+function span4(v) {
+	const s = String(v == null ? '' : v).trim();
+	if (s == 'default' || s == 'all')
+		return [ 0, IP4_MAX ];
+	const r = RANGE4_RE.exec(s);
+	if (r) {
+		const a = span4(r[1]), b = span4(r[2]);
+		return (a && b && a[0] <= b[0]) ? [ a[0], b[0] ] : null;
+	}
+	const m = CIDR4_RE.exec(s);
+	if (!m || [ 1, 2, 3, 4 ].some(i => +m[i] > 255) || +(m[5] || 0) > 32)
+		return null;
+	const size = Math.pow(2, 32 - (m[5] != null ? +m[5] : 32));
+	const lo = Math.floor((+m[1] * 16777216 + +m[2] * 65536 + +m[3] * 256 + +m[4]) / size) * size;
+	return [ lo, lo + size - 1 ];
+}
+
+function spanBits(sp) {
+	return 32 - Math.round(Math.log2(sp[1] - sp[0] + 1));
+}
+
+function spanText(sp) {
+	return ip4Text(sp[0]) + '/' + spanBits(sp);
+}
+
+function inSpan(sp, n) {
+	return n >= sp[0] && n <= sp[1];
+}
+
+function covers(outer, inner) {
+	return outer[0] <= inner[0] && outer[1] >= inner[1];
+}
+
+/* split any span into CIDR sized ones */
+function cidrSpans(sp) {
+	const out = [];
+	let lo = sp[0];
+	while (lo <= sp[1]) {
+		let size = 1;
+		while (size < 4294967296 && lo % (size * 2) == 0 && lo + size * 2 - 1 <= sp[1])
+			size *= 2;
+		out.push([ lo, lo + size - 1 ]);
+		lo += size;
+	}
+	return out;
+}
+
+/* drop spans that lie within another one */
+function widestSpans(list) {
+	return list.filter((a, i) => !list.some((b, j) => i != j && covers(b, a) && (!covers(a, b) || j < i)));
+}
+
+/* cut a span at all borders of the given spans */
+function cells(sp, cutters) {
+	const starts = [ sp[0] ];
+	for (const c of cutters) {
+		if (c[0] > sp[0] && c[0] <= sp[1]) starts.push(c[0]);
+		if (c[1] >= sp[0] && c[1] < sp[1]) starts.push(c[1] + 1);
+	}
+	const u = Array.from(new Set(starts)).sort((a, b) => a - b);
+	return u.map((lo, i) => [ lo, i + 1 < u.length ? u[i + 1] - 1 : sp[1] ]);
+}
+
+/* words of "ip" output that take a value, as { word: value } */
+function ipWords(words) {
+	const r = {};
+	for (let i = 0; i < words.length; i++)
+		if (r[words[i]] == null)
+			r[words[i]] = words[i + 1] || '';
+	return r;
+}
+
+/**
+ * Parse "ip -4 route show table all" (ip-full, ip-tiny or busybox) into
+ *   [ { table, target, type, dev, metric, linkdown } ]
+ */
+function parseIpRoutes(text) {
+	const out = [];
+	let cur = null;
+	for (const line of String(text || '').split('\n')) {
+		const w = line.trim().split(/\s+/);
+		if (!w[0])
+			continue;
+		if (w[0] == 'nexthop') {
+			/* multipath: one entry per hop */
+			if (cur)
+				out.push(Object.assign({}, cur, { dev: ipWords(w).dev || '' }));
+			continue;
+		}
+		const type = ROUTE_TYPES.includes(w[0]) ? w.shift() : 'unicast';
+		const o = ipWords(w.slice(1));
+		cur = {
+			table: o.table || 'main', target: w[0], type: type, dev: o.dev || '',
+			metric: +o.metric || 0, linkdown: w.includes('linkdown')
+		};
+		if (cur.dev || type != 'unicast')
+			out.push(cur);
+	}
+	return out;
+}
+
+/** Parse "ip -4 rule show" into rules shaped like the network.rule sections */
+function parseIpRules(text) {
+	const out = [];
+	for (const line of String(text || '').split('\n')) {
+		const m = LIVE_RULE_RE.exec(line.trim());
+		if (!m)
+			continue;
+		const w = m[2].trim().split(/\s+/);
+		const o = ipWords(w);
+		const r = { priority: m[1] };
+		if (w[0] == 'not') r.invert = '1';
+		if (o.from && o.from != 'all') r.src = o.from;
+		if (o.to && o.to != 'all') r.dest = o.to;
+		if (o.lookup) r.lookup = o.lookup;
+		if (o.suppress_prefixlength) r.suppress_prefixlength = o.suppress_prefixlength;
+		if ([ 'fwmark', 'iif', 'oif', 'ipproto', 'dport', 'sport', 'tos', 'uidrange', 'l3mdev' ].some(k => w.includes(k)))
+			r.other = '1';
+		if (o.lookup)
+			out.push(r);
+	}
+	return out;
+}
+
+/* rules in kernel order; netifd numbers rules without a priority by position */
+function routingRules(ctx) {
+	const list = [];
+	let order = 0;
+	const add = (r, prio, soft) => {
+		const src = r.src ? span4(r.src) : null, dest = r.dest ? span4(r.dest) : null;
+		if ((r.src && !src) || (r.dest && !dest))
+			return;
+		list.push({
+			prio: prio, src: src, dest: dest, invert: r.invert == '1', in: r.in || '', out: r.out || '',
+			/* conditions this check knows nothing about: the rule hits only some of the traffic */
+			partial: soft || !!(r.mark || r.ipproto || r.dport || r.sport || r.tos || r.uidrange || r.other),
+			lookup: r.action || r.goto ? null : r.lookup, action: r.action || '', goto: r.goto ? +r.goto : null,
+			suppress: r.suppress_prefixlength != null && r.suppress_prefixlength !== '' ? +r.suppress_prefixlength : -1,
+			uci: soft ? null : r
+		});
+	};
+	for (const r of ctx.rules || []) {
+		if (r.disabled == '1')
+			continue;
+		order++;
+		add(r, r.priority ? +r.priority : order, false);
+	}
+	/* rules of other programs: only used to clear a connection, never to blame it */
+	for (const r of ctx.foreignRules || [])
+		add(r, +r.priority, true);
+	add({ lookup: 'main' }, 32766, false);
+	add({ lookup: 'default' }, 32767, false);
+	return list.map((r, i) => [ r, i ]).sort((a, b) => a[0].prio - b[0].prio || a[1] - b[1]).map(x => x[0]);
+}
+
+/* longest prefix match: { zones, blocked, next } or null without a route */
+function lookupRoute(table, d, suppress) {
+	let best = [];
+	for (const r of table || []) {
+		if (!inSpan(r.span, d) || r.len <= suppress)
+			continue;
+		const b = best[0];
+		if (!b || r.len > b.len || (r.len == b.len && r.metric < b.metric))
+			best = [ r ];
+		else if (r.len == b.len && r.metric == b.metric)
+			best.push(r);
+	}
+	if (!best.length || best[0].type == 'throw')
+		return null;
+	return {
+		blocked: best[0].type != 'unicast',
+		zones: uniq(best.map(r => r.zone || ''))
+	};
+}
+
+/* where a packet s -> d goes: { zones, rule } | { blocked } | { ok } */
+function walkRules(rules, tables, s, d, want, iface) {
+	let min = 0;
+	for (const r of rules) {
+		if (r.prio < min)
+			continue;
+		if (r.out && !r.invert)
+			continue; /* only for sockets bound to a device, never for forwarded packets */
+		let hit = (!r.src || inSpan(r.src, s)) && (!r.dest || inSpan(r.dest, d));
+		let partial = r.partial;
+		if (r.in) {
+			if (iface == null) partial = true;
+			else hit = hit && r.in == iface;
+		}
+		if (r.invert) {
+			if (r.partial || partial || r.out) partial = hit = true;
+			else hit = !hit;
+		}
+		if (!hit)
+			continue;
+		if (r.goto != null) {
+			if (!partial) min = r.goto;
+			continue;
+		}
+		if (r.action) {
+			if (!partial && r.action != 'throw') return { blocked: true };
+			continue;
+		}
+		const res = lookupRoute(tables[r.lookup], d, r.suppress);
+		if (!res)
+			continue;
+		if (!res.blocked && res.zones.includes(want))
+			return { ok: true };
+		if (partial)
+			continue;
+		return res.blocked ? { blocked: true } : { zones: res.zones, rule: r };
+	}
+	return { blocked: true };
+}
+
+/**
+ * Check allowed connections against the IPv4 policy routing.
+ *
+ * ctx = {
+ *   rules:        network.rule sections (as configured, order matters)
+ *   foreignRules: active rules that do not come from /etc/config/network
+ *   routes:       [ { table, target, type, metric, zone, iface, linkdown } ]
+ *   uplinks:      names of zones that lead to the internet
+ * }
+ *
+ * Returns [ { conn, reply, src, dest, want, got, rule, example, whole, fix } ];
+ * fix is a network.rule ({ priority, src, dest, lookup }) that solves it, or null.
+ *
+ * Only certain cases are reported. Left out are uplink zones as target (which
+ * uplink the internet traffic uses is a choice, not a mistake), IP sets, IPv6,
+ * the router itself, and networks that no table routes into the wanted zone.
+ */
+function checkRouting(model, ctx) {
+	const tables = {}, local = [], zoneNets = {}, zoneIfaces = [];
+	const uplink = {};
+	for (const z of ctx.uplinks || [])
+		uplink[z] = true;
+
+	for (const r of ctx.routes || []) {
+		const sp = span4(r.target);
+		if (!sp)
+			continue;
+		const e = { span: sp, len: spanBits(sp), type: r.type || 'unicast', metric: +r.metric || 0, zone: r.zone || null, iface: r.iface || null };
+		if (r.table == 'local' || [ 'local', 'broadcast', 'multicast', 'anycast' ].includes(e.type)) {
+			local.push(sp);
+			continue;
+		}
+		(tables[r.table || 'main'] = tables[r.table || 'main'] || []).push(e);
+		if (e.type != 'unicast' || !e.zone)
+			continue;
+		/* default routes, also as two halves like OpenVPN sets them */
+		if (e.len <= 1)
+			uplink[e.zone] = true;
+		else if (!r.linkdown)
+			(zoneNets[e.zone] = zoneNets[e.zone] || []).push(sp);
+		if (e.len > 1 && e.iface)
+			zoneIfaces.push(e);
+	}
+	for (const z in zoneNets)
+		zoneNets[z] = widestSpans(zoneNets[z]);
+
+	const rules = routingRules(ctx);
+	const tableNames = Object.keys(tables).sort((a, b) => (b == 'main') - (a == 'main') || a.localeCompare(b));
+	const srcCuts = rules.filter(r => r.src).map(r => r.src).concat(zoneIfaces.map(e => e.span));
+	const destCuts = rules.filter(r => r.dest).map(r => r.dest).concat(local, ...tableNames.map(t => tables[t].map(r => r.span)));
+	const cache = {};
+
+	const ifaceOf = (n, zone) => {
+		let best = null;
+		for (const e of zoneIfaces)
+			if (e.zone == zone && inSpan(e.span, n) && (!best || e.len > best.len))
+				best = e;
+		return best ? best.iface : null;
+	};
+
+	const suggest = (S, D, bad, want) => {
+		const first = Math.min(...bad.map(b => b.rule.prio));
+		for (const t of tableNames) {
+			if (!bad.every(b => { const r = lookupRoute(tables[t], b.d[0], -1); return r && !r.blocked && r.zones.includes(want); }))
+				continue;
+			/* the priority the user already gives to such exceptions, else just before the culprit */
+			const count = {};
+			for (const r of rules)
+				if (r.uci && r.uci.priority && r.src && r.dest && r.lookup == t && r.prio < first)
+					count[r.prio] = (count[r.prio] || 0) + 1;
+			const prios = Object.keys(count).sort((a, b) => count[b] - count[a] || b - a).map(Number).slice(0, 1).concat(first - 1);
+			for (const prio of prios) {
+				if (prio < 1)
+					continue;
+				const fix = { priority: String(prio), src: spanText(S), dest: spanText(D), lookup: t };
+				const after = routingRules(Object.assign({}, ctx, { rules: (ctx.rules || []).concat([ fix ]) }));
+				if (bad.every(b => walkRules(after, tables, b.s[0], b.d[0], want, b.iface).ok))
+					return fix;
+			}
+		}
+		return null;
+	};
+
+	const checkPair = (S, srcZone, D, want) => {
+		const key = [ spanText(S), srcZone, spanText(D), want ].join(' ');
+		if (key in cache)
+			return cache[key];
+		cache[key] = null;
+
+		const sc = cells(S, srcCuts), dc = cells(D, destCuts);
+		if (sc.length * dc.length > ROUTE_CHECK_MAX_CELLS)
+			return null;
+
+		const dests = dc.filter(d => !local.some(l => inSpan(l, d[0])) && tableNames.some(t => {
+			const r = lookupRoute(tables[t], d[0], -1);
+			return r && !r.blocked && r.zones.includes(want);
+		}));
+		const bad = [];
+		for (const s of sc) {
+			/* the router's own addresses do not send forwarded traffic */
+			if (local.some(l => covers(l, s)))
+				continue;
+			const iface = ifaceOf(s[0], srcZone);
+			const srcRules = rules.filter(r => !r.src || r.invert || inSpan(r.src, s[0]));
+			for (const d of dests) {
+				const res = walkRules(srcRules, tables, s[0], d[0], want, iface);
+				if (!res.ok && !res.blocked && !res.zones.includes(''))
+					bad.push({ s: s, d: d, iface: iface, rule: res.rule, got: res.zones });
+			}
+		}
+		if (!bad.length)
+			return null;
+
+		const size = b => (b.s[1] - b.s[0] + 1) * (b.d[1] - b.d[0] + 1);
+		const main = bad.reduce((a, b) => size(b) > size(a) ? b : a);
+		const host = sp => ip4Text(sp[1] > sp[0] ? sp[0] + (sp[0] % 256 == 0 ? 1 : 0) : sp[0]);
+		return cache[key] = {
+			src: spanText(S), dest: spanText(D), want: want, got: main.got.join(', '),
+			rule: { priority: main.rule.prio, src: main.rule.src ? spanText(main.rule.src) : '', dest: main.rule.dest ? spanText(main.rule.dest) : '', lookup: main.rule.lookup },
+			example: [ host(main.s), host(main.d) ],
+			whole: bad.length == sc.filter(s => !local.some(l => covers(l, s))).length * dests.length,
+			fix: suggest(S, D, bad, want)
+		};
+	};
+
+	/* IPv4 spans of an endpoint; without addresses the networks behind its zone */
+	const spansOf = (ep, asTarget) => {
+		const nets = zoneNets[ep.zone] || [];
+		if (ep.router || ep.ipset)
+			return [];
+		if (!ep.addrs)
+			return uplink[ep.zone] ? [] : nets;
+		const own = [].concat(...ep.addrs.map(span4).filter(Boolean).map(cidrSpans));
+		if (!asTarget)
+			return widestSpans(own);
+		/* only the part that is routed into the zone at all */
+		const cut = [];
+		for (const a of own)
+			for (const n of nets)
+				if (covers(n, a)) cut.push(a);
+				else if (covers(a, n)) cut.push(n);
+		return widestSpans(cut);
+	};
+
+	const out = [];
+	for (const cid of connectionOrder(model)) {
+		const c = model.connections[cid];
+		if (!c.enabled || c.action != 'ACCEPT' || c.family == 'ipv6')
+			continue;
+		const a = resolveObject(model, c.src, []), b = resolveObject(model, c.dest, []);
+		const seen = {};
+
+		/* packets from `from` into the zone of `to` */
+		const check = (from, to, reply) => {
+			for (const f of from) {
+				for (const t of to) {
+					if (f.router || t.router || uplink[t.zone])
+						continue;
+					for (const S of spansOf(f, false)) {
+						for (const D of spansOf(t, true)) {
+							const r = checkPair(S, f.zone, D, t.zone);
+							const k = spanText(S) + ' ' + spanText(D) + ' ' + t.zone;
+							if (!r || seen[k])
+								continue;
+							seen[k] = true;
+							out.push(Object.assign({ conn: cid, reply: reply }, r));
+						}
+					}
+				}
+			}
+		};
+
+		check(a, b, false);
+		if (c.bidir)
+			check(b, a, false);
+		/* answers are routed on their own, by the address of the answering host */
+		check(b, a, true);
+	}
+	return out;
+}
+
 return baseclass.extend({
 	SECTION_PREFIX: SECTION_PREFIX,
 	PASSTHROUGH_OPTS: PASSTHROUGH_OPTS,
@@ -1218,5 +1638,8 @@ return baseclass.extend({
 	isOwnedFirewallSection: isOwnedFirewallSection,
 	importFirewall: importFirewall,
 	mergeConnections: mergeConnections,
-	mergeOpposite: mergeOpposite
+	mergeOpposite: mergeOpposite,
+	parseIpRoutes: parseIpRoutes,
+	parseIpRules: parseIpRules,
+	checkRouting: checkRouting
 });

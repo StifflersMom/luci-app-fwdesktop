@@ -30,6 +30,10 @@ and `nat` sections.
   mark, ports, priority → table, goto or prohibit/unreachable/blackhole) and
   static routes per routing table on the *Routing* tab, with a live view of
   `ip rule` / `ip route`; stored in `/etc/config/network`.
+- **Routing check:** an allowed connection whose IPv4 traffic or replies the
+  routing rules send out of another zone is marked on the *Connections* tab,
+  and the missing routing rule can be added from there. Which uplink internet
+  traffic uses is not checked.
 - **Firewall general settings** (*Settings* tab): the fw4 `defaults` section
   of `/etc/config/firewall` like LuCI's *General Settings*: SYN-flood
   protection (rate/burst), drop invalid packets, default input/output/forward
